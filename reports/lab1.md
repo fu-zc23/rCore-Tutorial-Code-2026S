@@ -8,7 +8,24 @@
 
 ## 简答作业
 
+1. 特权级出错行为（RustSBI 版本为 0.3.0-alpha.2）
 
+    若在 U 态使用 S 态特权指令或访问 S 态特权指令，程序均会报错：
+
+    ``[kernel] IllegalInstruction in application, kernel killed it.``
+
+    若访问非法地址，程序会报错如下：
+
+    ``[kernel] PageFault in application, bad addr = 0x0, bad instruction = 0x804003a4, kernel killed it.``
+
+2. 深入理解 `trap.S`
+    1. 刚进入 `__restore` 时，`sp` 指向当前任务内核栈的栈顶。两种使用情景：处理 trap 后返回 U 态；首次运行任务。
+    2. 特殊处理了 `sstatus`、`sepc`、`sscratch` 寄存器，将它们从 TrapContext 中回复。`sstatus` 中的 `SPP` 位决定了 `sret` 返回到哪个特权级；`sepc` 寄存器决定了 `sret` 返回到哪个地址；`sscratch` 用来保存用户栈指针，配合 `sp` 完成用户栈和内核栈的切换。
+    3. `x2(sp)` 保存的是内核栈指针，通过 `sscratch` 寄存器来保存和恢复用户栈指针；`x4(tp)` 在目前的实验中不会用到。
+    4. `sp` 恢复为用户栈指针，`sscratch` 为内核栈指针。
+    5. 状态切换发生于 `sret` 指令，该指令会把特权级恢复到 `sstatus.SPP` 指示的特权级，并把 `pc` 设置为 `sepc` 返回用户态。
+    6. `sp` 为内核栈指针，`sscratch` 为用户栈指针。
+    7. 从 U 态发生 trap 开始（如 `ecall` 指令），会跳转到 `stvec` 所指向的 `__alltraps` 即 `trap.S` 中，然后完成内核栈切换、上下文保存，进入 `trap_handler` 函数。因此在进入 `trap.S` 时已经进入 S 态了。
 
 ## Honor Code
 
