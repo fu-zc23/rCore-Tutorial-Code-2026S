@@ -262,6 +262,65 @@ impl MemorySet {
             false
         }
     }
+
+    pub(crate) fn mmap(
+        &mut self,
+        start: VirtAddr,
+        len: usize,
+        permission: MapPermission,
+    ) -> Result<(), ()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start.0.checked_add(len).ok_or(())?;
+        let end: VirtAddr = end.into();
+        let start_vpn = start.floor();
+        let end_vpn = end.ceil();
+        for vpn_num in start_vpn.0..end_vpn.0 {
+            let vpn = VirtPageNum(vpn_num);
+            if let Some(pte) = self.page_table.translate(vpn) {
+                if pte.is_valid() {
+                    return Err(());
+                }
+            }
+        }
+        let mut map_area = MapArea::new(start, end, MapType::Framed, permission);
+        for vpn in map_area.vpn_range {
+            let frame = frame_alloc().ok_or(())?;
+            let ppn = frame.ppn;
+            map_area.data_frames.insert(vpn, frame);
+            let pte_flags = PTEFlags::from_bits(map_area.map_perm.bits).unwrap();
+            self.page_table.map(vpn, ppn, pte_flags);
+        }
+        self.areas.push(map_area);
+        Ok(())
+    }
+
+    pub(crate) fn munmap(&mut self, start: VirtAddr, len: usize) -> Result<(), ()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start.0.checked_add(len).ok_or(())?;
+        let end: VirtAddr = end.into();
+        let start_vpn = start.floor();
+        let end_vpn = end.ceil();
+        for vpn_num in start_vpn.0..end_vpn.0 {
+            let vpn = VirtPageNum(vpn_num);
+            if self.page_table.translate(vpn).map(|pte| pte.is_valid()) != Some(true) {
+                return Err(());
+            }
+        }
+        for vpn_num in start_vpn.0..end_vpn.0 {
+            let vpn = VirtPageNum(vpn_num);
+            for area in self.areas.iter_mut() {
+                if area.map_type == MapType::Framed {
+                    area.data_frames.remove(&vpn);
+                }
+            }
+            self.page_table.unmap(vpn);
+        }
+        Ok(())
+    }
 }
 /// map area structure, controls a contiguous piece of virtual memory
 pub struct MapArea {
