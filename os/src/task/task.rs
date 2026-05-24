@@ -66,6 +66,9 @@ pub struct TaskControlBlockInner {
     pub exit_code: i32,
     pub fd_table: Vec<Option<Arc<dyn File + Send + Sync>>>,
 
+    pub stride: u64,
+    pub priority: u64,
+
     /// Heap bottom
     pub heap_bottom: usize,
 
@@ -133,6 +136,8 @@ impl TaskControlBlock {
                         // 2 -> stderr
                         Some(Arc::new(Stdout)),
                     ],
+                    stride: 0,
+                    priority: 16,
                     heap_bottom: user_sp,
                     program_brk: user_sp,
                 })
@@ -214,6 +219,8 @@ impl TaskControlBlock {
                     children: Vec::new(),
                     exit_code: 0,
                     fd_table: new_fd_table,
+                    stride: parent_inner.stride,
+                    priority: parent_inner.priority,
                     heap_bottom: parent_inner.heap_bottom,
                     program_brk: parent_inner.program_brk,
                 })
