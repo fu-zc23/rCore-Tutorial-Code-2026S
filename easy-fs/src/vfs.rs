@@ -10,6 +10,7 @@ use spin::{Mutex, MutexGuard};
 pub struct Inode {
     block_id: usize,
     block_offset: usize,
+    inode_id: u32,
     fs: Arc<Mutex<EasyFileSystem>>,
     block_device: Arc<dyn BlockDevice>,
 }
@@ -21,13 +22,23 @@ impl Inode {
         block_offset: usize,
         fs: Arc<Mutex<EasyFileSystem>>,
         block_device: Arc<dyn BlockDevice>,
+        inode_id: u32,
     ) -> Self {
         Self {
             block_id: block_id as usize,
             block_offset,
+            inode_id,
             fs,
             block_device,
         }
+    }
+    /// Get inode id.
+    pub fn inode_id(&self) -> u32 {
+        self.inode_id
+    }
+    /// Check whether current inode is a directory.
+    pub fn is_dir(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_dir())
     }
     /// Call a function over a disk inode to read it
     fn read_disk_inode<V>(&self, f: impl FnOnce(&DiskInode) -> V) -> V {
@@ -69,6 +80,7 @@ impl Inode {
                     block_offset,
                     self.fs.clone(),
                     self.block_device.clone(),
+                    inode_id,
                 ))
             })
         })
@@ -135,8 +147,121 @@ impl Inode {
             block_offset,
             self.fs.clone(),
             self.block_device.clone(),
+            new_inode_id,
         )))
         // release efs lock automatically by compiler
+    }
+    /// Count hard links of an inode in current directory.
+    pub fn count_links(&self, inode_id: u32) -> u32 {
+        let _fs = self.fs.lock();
+        self.read_disk_inode(|disk_inode| {
+            assert!(disk_inode.is_dir());
+            let file_count = (disk_inode.size as usize) / DIRENT_SZ;
+            let mut dirent = DirEntry::empty();
+            let mut count: u32 = 0;
+            for i in 0..file_count {
+                assert_eq!(
+                    disk_inode.read_at(DIRENT_SZ * i, dirent.as_bytes_mut(), &self.block_device,),
+                    DIRENT_SZ,
+                );
+                if dirent.inode_id() == inode_id {
+                    count += 1;
+                }
+            }
+            count
+        })
+    }
+    /// Create a hard link in current directory.
+    pub fn link(&self, old_name: &str, new_name: &str) -> bool {
+        let mut fs = self.fs.lock();
+        let old_inode_id = self.read_disk_inode(|disk_inode| {
+            assert!(disk_inode.is_dir());
+            if old_name == new_name {
+                return None;
+            }
+            if self.find_inode_id(new_name, disk_inode).is_some() {
+                return None;
+            }
+            self.find_inode_id(old_name, disk_inode)
+        });
+        let Some(old_inode_id) = old_inode_id else {
+            return false;
+        };
+        self.modify_disk_inode(|root_inode| {
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            let new_size = (file_count + 1) * DIRENT_SZ;
+            self.increase_size(new_size as u32, root_inode, &mut fs);
+            let dirent = DirEntry::new(new_name, old_inode_id);
+            root_inode.write_at(
+                file_count * DIRENT_SZ,
+                dirent.as_bytes(),
+                &self.block_device,
+            );
+        });
+        block_cache_sync_all();
+        true
+    }
+    /// Remove a hard link in current directory.
+    pub fn unlink(&self, name: &str) -> Option<u32> {
+        let mut target: Option<(usize, u32)> = None;
+        {
+            let _fs = self.fs.lock();
+            self.read_disk_inode(|disk_inode| {
+                assert!(disk_inode.is_dir());
+                let file_count = (disk_inode.size as usize) / DIRENT_SZ;
+                let mut dirent = DirEntry::empty();
+                for i in 0..file_count {
+                    assert_eq!(
+                        disk_inode.read_at(
+                            DIRENT_SZ * i,
+                            dirent.as_bytes_mut(),
+                            &self.block_device,
+                        ),
+                        DIRENT_SZ,
+                    );
+                    if dirent.name() == name {
+                        target = Some((i, dirent.inode_id()));
+                        break;
+                    }
+                }
+            });
+        }
+        let Some((idx, inode_id)) = target else {
+            return None;
+        };
+        let _fs = self.fs.lock();
+        self.modify_disk_inode(|root_inode| {
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            if idx >= file_count {
+                return;
+            }
+            let last_idx = file_count - 1;
+            if idx != last_idx {
+                let mut last_dirent = DirEntry::empty();
+                assert_eq!(
+                    root_inode.read_at(
+                        DIRENT_SZ * last_idx,
+                        last_dirent.as_bytes_mut(),
+                        &self.block_device,
+                    ),
+                    DIRENT_SZ
+                );
+                root_inode.write_at(
+                    DIRENT_SZ * idx,
+                    last_dirent.as_bytes(),
+                    &self.block_device,
+                );
+            }
+            let empty = DirEntry::empty();
+            root_inode.write_at(
+                DIRENT_SZ * last_idx,
+                empty.as_bytes(),
+                &self.block_device,
+            );
+            root_inode.size -= DIRENT_SZ as u32;
+        });
+        block_cache_sync_all();
+        Some(inode_id)
     }
     /// List inodes under current inode
     pub fn ls(&self) -> Vec<String> {
