@@ -49,6 +49,16 @@ pub struct ProcessControlBlockInner {
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     /// condvar list
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+    /// whether deadlock detection is enabled
+    pub deadlock_detect_enabled: bool,
+    /// current owner for each blocking mutex
+    pub mutex_owner: Vec<Option<usize>>,
+    /// current requested mutex for each thread
+    pub mutex_waiting: Vec<Option<usize>>,
+    /// current allocated semaphore units per thread
+    pub semaphore_alloc: Vec<Vec<usize>>,
+    /// current requested semaphore for each thread
+    pub semaphore_waiting: Vec<Option<usize>>,
 }
 
 impl ProcessControlBlockInner {
@@ -81,6 +91,178 @@ impl ProcessControlBlockInner {
     /// get a task with tid in this process
     pub fn get_task(&self, tid: usize) -> Arc<TaskControlBlock> {
         self.tasks[tid].as_ref().unwrap().clone()
+    }
+
+    fn sync_resize(&mut self) {
+        let thread_count = self.tasks.len();
+        let mutex_count = self.mutex_list.len();
+        let semaphore_count = self.semaphore_list.len();
+        self.mutex_owner.resize(mutex_count, None);
+        self.mutex_waiting.resize(thread_count, None);
+        self.semaphore_waiting.resize(thread_count, None);
+        self.semaphore_alloc.resize_with(thread_count, Vec::new);
+        for allocation in self.semaphore_alloc.iter_mut() {
+            allocation.resize(semaphore_count, 0);
+        }
+    }
+
+    fn is_finished(&self, tid: usize) -> bool {
+        self.tasks
+            .get(tid)
+            .and_then(|task| task.as_ref())
+            .map_or(true, |task| task.inner_exclusive_access().exit_code.is_some())
+    }
+
+    fn mutex_state_safe(&self) -> bool {
+        let mut work: Vec<usize> = self
+            .mutex_owner
+            .iter()
+            .map(|owner| usize::from(owner.is_none()))
+            .collect();
+        let mut finish: Vec<bool> = (0..self.tasks.len()).map(|tid| self.is_finished(tid)).collect();
+        loop {
+            let mut progress = false;
+            for tid in 0..self.tasks.len() {
+                if finish[tid] {
+                    continue;
+                }
+                let need_satisfied =
+                    self.mutex_waiting[tid].map_or(true, |mutex_id| work[mutex_id] > 0);
+                if !need_satisfied {
+                    continue;
+                }
+                finish[tid] = true;
+                progress = true;
+                for (mutex_id, owner) in self.mutex_owner.iter().enumerate() {
+                    if *owner == Some(tid) {
+                        work[mutex_id] += 1;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        finish.into_iter().all(|done| done)
+    }
+
+    fn semaphore_state_safe(&self) -> bool {
+        let semaphore_count = self.semaphore_list.len();
+        let mut work = vec![0; semaphore_count];
+        for sem_id in 0..semaphore_count {
+            work[sem_id] = self.semaphore_list[sem_id]
+                .as_ref()
+                .map_or(0, |sem| sem.available());
+        }
+        let mut finish: Vec<bool> = (0..self.tasks.len()).map(|tid| self.is_finished(tid)).collect();
+        loop {
+            let mut progress = false;
+            for tid in 0..self.tasks.len() {
+                if finish[tid] {
+                    continue;
+                }
+                let need_satisfied = self.semaphore_waiting[tid].map_or(true, |sem_id| work[sem_id] > 0);
+                if !need_satisfied {
+                    continue;
+                }
+                finish[tid] = true;
+                progress = true;
+                for sem_id in 0..semaphore_count {
+                    work[sem_id] += self.semaphore_alloc[tid][sem_id];
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        finish.into_iter().all(|done| done)
+    }
+
+    pub fn register_mutex(&mut self, mutex_id: usize) {
+        self.sync_resize();
+        self.mutex_owner[mutex_id] = None;
+    }
+
+    pub fn register_semaphore(&mut self, sem_id: usize) {
+        self.sync_resize();
+        for allocation in self.semaphore_alloc.iter_mut() {
+            allocation[sem_id] = 0;
+        }
+    }
+
+    pub fn set_deadlock_detect_enabled(&mut self, enabled: usize) -> isize {
+        match enabled {
+            0 => self.deadlock_detect_enabled = false,
+            1 => self.deadlock_detect_enabled = true,
+            _ => return -1,
+        }
+        0
+    }
+
+    pub fn mutex_lock_before(&mut self, tid: usize, mutex_id: usize) -> bool {
+        self.sync_resize();
+        if self.mutex_owner[mutex_id].is_none() {
+            return false;
+        }
+        self.mutex_waiting[tid] = Some(mutex_id);
+        if self.deadlock_detect_enabled && !self.mutex_state_safe() {
+            self.mutex_waiting[tid] = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn mutex_lock_after(&mut self, tid: usize, mutex_id: usize) {
+        self.sync_resize();
+        self.mutex_waiting[tid] = None;
+        self.mutex_owner[mutex_id] = Some(tid);
+    }
+
+    pub fn mutex_unlock_after(&mut self, tid: usize, mutex_id: usize, next_tid: Option<usize>) {
+        self.sync_resize();
+        if self.mutex_owner[mutex_id] != Some(tid)
+        {
+            return;
+        }
+        self.mutex_owner[mutex_id] = next_tid;
+        if let Some(next_tid) = next_tid {
+            self.mutex_waiting[next_tid] = None;
+        }
+    }
+
+    pub fn semaphore_down_before(&mut self, tid: usize, sem_id: usize) -> bool {
+        self.sync_resize();
+        let available = self.semaphore_list[sem_id]
+            .as_ref()
+            .map_or(0, |sem| sem.available());
+        if available > 0 {
+            return false;
+        }
+        self.semaphore_waiting[tid] = Some(sem_id);
+        if self.deadlock_detect_enabled && !self.semaphore_state_safe() {
+            self.semaphore_waiting[tid] = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn semaphore_down_after(&mut self, tid: usize, sem_id: usize) {
+        self.sync_resize();
+        self.semaphore_waiting[tid] = None;
+        if self.semaphore_alloc[tid][sem_id] == 0 {
+            self.semaphore_alloc[tid][sem_id] = 1;
+        }
+    }
+
+    pub fn semaphore_up_after(&mut self, tid: usize, sem_id: usize, next_tid: Option<usize>) {
+        self.sync_resize();
+        if self.semaphore_alloc[tid][sem_id] > 0 {
+            self.semaphore_alloc[tid][sem_id] -= 1;
+        }
+        if let Some(next_tid) = next_tid {
+            self.semaphore_waiting[next_tid] = None;
+            self.semaphore_alloc[next_tid][sem_id] += 1;
+        }
     }
 }
 
@@ -119,6 +301,11 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    deadlock_detect_enabled: false,
+                    mutex_owner: Vec::new(),
+                    mutex_waiting: Vec::new(),
+                    semaphore_alloc: Vec::new(),
+                    semaphore_waiting: Vec::new(),
                 })
             },
         });
@@ -245,6 +432,11 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    deadlock_detect_enabled: false,
+                    mutex_owner: Vec::new(),
+                    mutex_waiting: Vec::new(),
+                    semaphore_alloc: Vec::new(),
+                    semaphore_waiting: Vec::new(),
                 })
             },
         });
